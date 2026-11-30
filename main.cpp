@@ -231,7 +231,7 @@ int main(int argc, char *argv[]) {
 
   auto *interval_label = new QLabel("Interval (ms):", interval_row);
   auto *interval_input = new QSpinBox(interval_row);
-  interval_input->setRange(10, 60000);
+  interval_input->setRange(2, 60000);
   interval_input->setValue(100);
 
   interval_layout->addWidget(interval_label);
@@ -243,7 +243,7 @@ int main(int argc, char *argv[]) {
 
   auto *duration_label = new QLabel("Duration (ms):", duration_row);
   auto *duration_input = new QSpinBox(duration_row);
-  duration_input->setRange(5, 50);
+  duration_input->setRange(1, 50);
   duration_input->setValue(10);
 
   duration_layout->addWidget(duration_label);
@@ -252,7 +252,7 @@ int main(int argc, char *argv[]) {
 
   QObject::connect(
       interval_input, &QSpinBox::valueChanged,
-      [duration_input](const int v) { duration_input->setRange(5, v / 2); });
+      [duration_input](const int v) { duration_input->setRange(1, v / 2); });
 
   auto *buttons_box = new QWidget();
   auto *buttons_layout = new QHBoxLayout(buttons_box);
