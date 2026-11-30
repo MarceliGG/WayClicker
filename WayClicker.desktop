@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=WayClicker
+Comment=Wayland-first autoclicker
+Keywords=autoclicker;mouse;
+Exec=WayClicker
+Icon=application-x-executable
+Terminal=false
+Categories=Utility;Qt;
