@@ -1,10 +1,5 @@
-WayClicker
-.qt/
-*_autogen/
-xx-hotkey-v1-*
-
-# CMake generated files
 CMakeFiles/
+build/
 CMakeCache.txt
 cmake_install.cmake
 Makefile
