@@ -3,6 +3,7 @@
 #include <QApplication>
 #include <QByteArray>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
@@ -12,6 +13,7 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -20,8 +22,13 @@
 #include <cstring>
 #include <iostream>
 #include <mutex>
+#include <qdialog.h>
+#include <qkeysequence.h>
+#include <qobject.h>
+#include <qpushbutton.h>
 #include <stop_token>
 #include <thread>
+#include <xkbcommon/xkbcommon.h>
 
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
@@ -36,11 +43,72 @@ std::mutex waitMutex;
 std::condition_variable_any wake;
 std::jthread worker;
 
+class RebindDialog : public QDialog {
+public:
+  uint32_t key = 0, mods = 0;
+  QString text;
+  RebindDialog(QWidget *p) : QDialog(p) {
+    this->setFixedWidth(400);
+    auto *layout = new QVBoxLayout(this);
+    auto *label =
+        new QLabel("Press the new key combination (Esc to cancel). Only some "
+                   "keys, like F-keys, are allowed without modifiers.");
+    label->setWordWrap(true);
+    layout->addWidget(label);
+  }
+
+protected:
+  void keyPressEvent(QKeyEvent *e) override {
+    if (e->key() == Qt::Key_Escape) {
+      reject();
+      return;
+    }
+
+    switch (e->key()) {
+    case Qt::Key_Shift:
+    case Qt::Key_Control:
+    case Qt::Key_Alt:
+    case Qt::Key_Meta:
+      return;
+    }
+
+    key = xkb_keysym_to_lower(e->nativeVirtualKey());
+    mods = 0;
+    if (e->modifiers() & Qt::ShiftModifier)
+      mods |= XX_HOTKEY_MANAGER_V1_MODIFIERS_SHIFT;
+    if (e->modifiers() & Qt::ControlModifier)
+      mods |= XX_HOTKEY_MANAGER_V1_MODIFIERS_CTRL;
+    if (e->modifiers() & Qt::AltModifier)
+      mods |= XX_HOTKEY_MANAGER_V1_MODIFIERS_ALT;
+    if (e->modifiers() & Qt::MetaModifier)
+      mods |= XX_HOTKEY_MANAGER_V1_MODIFIERS_SUPER;
+
+    const bool produces_text = xkb_keysym_to_utf32(key) != 0;
+
+    const uint32_t real_mods = XX_HOTKEY_MANAGER_V1_MODIFIERS_CTRL |
+                              XX_HOTKEY_MANAGER_V1_MODIFIERS_ALT |
+                              XX_HOTKEY_MANAGER_V1_MODIFIERS_SUPER;
+    if (produces_text && !(mods & real_mods))
+      return;
+
+    text =
+        QKeySequence(e->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier |
+                                       Qt::AltModifier | Qt::MetaModifier) |
+                     e->key())
+            .toString(QKeySequence::PortableText);
+
+    accept();
+  }
+};
+
 class HotkeyWorker final : public QThread {
   Q_OBJECT
 
 public:
   using QThread::QThread;
+  void rebind(uint32_t keysym, uint32_t mods) {
+    pending.store((uint64_t(mods) << 32) | keysym, std::memory_order_release);
+  }
 
 signals:
   void activated();
@@ -94,7 +162,7 @@ protected:
 
     hotkey = xx_hotkey_manager_v1_create_hotkey(manager);
 
-    static const xx_hotkey_v1_listener hotkey_listener = {
+    hotkey_listener = {
         .bound =
             [](void *data, xx_hotkey_v1 *) {
               auto *self = static_cast<HotkeyWorker *>(data);
@@ -125,15 +193,17 @@ protected:
         .released = [](void *, xx_hotkey_v1 *, uint32_t, uint32_t) {},
     };
 
-    xx_hotkey_v1_add_listener(hotkey, &hotkey_listener, this);
-    xx_hotkey_v1_set_description(hotkey, "Toggle WayClicker");
-    xx_hotkey_v1_set_key_trigger(hotkey, XKB_KEY_F6, 0);
-    xx_hotkey_v1_commit(hotkey);
+    createHotkey(XKB_KEY_F6, 0);
 
     timespec ts{0, 100'000'000}; // 100 ms
     while (!isInterruptionRequested()) {
       if (wl_display_dispatch_timeout(display, &ts) < 0)
         break;
+
+      if (uint64_t p = pending.exchange(0, std::memory_order_acquire)) {
+        createHotkey(uint32_t(p), uint32_t(p >> 32));
+        wl_display_flush(display);
+      }
     }
 
     if (hotkey)
@@ -147,6 +217,21 @@ protected:
 private:
   xx_hotkey_manager_v1 *manager = nullptr;
   xx_hotkey_v1 *hotkey = nullptr;
+  inline static xx_hotkey_v1_listener hotkey_listener{};
+
+  std::atomic<uint64_t> pending{0};
+
+  void createHotkey(uint32_t keysym, uint32_t mods) {
+    if (hotkey) {
+      xx_hotkey_v1_destroy(hotkey);
+      hotkey = nullptr;
+    }
+    hotkey = xx_hotkey_manager_v1_create_hotkey(manager);
+    xx_hotkey_v1_add_listener(hotkey, &hotkey_listener, this);
+    xx_hotkey_v1_set_description(hotkey, "Toggle WayClicker");
+    xx_hotkey_v1_set_key_trigger(hotkey, keysym, mods);
+    xx_hotkey_v1_commit(hotkey);
+  }
 };
 
 static void udev_emit(int fd, int type, int code, int value) {
@@ -250,6 +335,16 @@ int main(int argc, char *argv[]) {
   duration_layout->addWidget(duration_input);
   main_layout->addWidget(duration_row);
 
+  auto *bind_row = new QWidget();
+  auto *bind_layout = new QHBoxLayout(bind_row);
+
+  auto *bind_label = new QLabel("Keybind:", bind_row);
+  auto *bind_button = new QPushButton("F6");
+
+  bind_layout->addWidget(bind_label);
+  bind_layout->addWidget(bind_button);
+  main_layout->addWidget(bind_row);
+
   QObject::connect(
       interval_input, &QSpinBox::valueChanged,
       [duration_input](const int v) { duration_input->setRange(1, v / 2); });
@@ -285,12 +380,18 @@ int main(int argc, char *argv[]) {
   QObject::connect(stop_button, &QPushButton::clicked, stopClicked);
 
   HotkeyWorker hotkey_worker;
+  QString pending_text;
 
   QObject::connect(&hotkey_worker, &HotkeyWorker::registrationResult, &window,
                    [&](bool ok, const QString &msg) {
-                     if (!ok) {
-                       const QByteArray text = msg.toLocal8Bit();
-                       std::cerr << text.constData() << std::endl;
+                     if (ok) {
+                       if (!pending_text.isEmpty()) {
+                         bind_button->setText(pending_text);
+                         pending_text.clear();
+                       }
+                     } else {
+                       pending_text.clear();
+                       std::cerr << msg.toLocal8Bit().constData() << std::endl;
                        QMessageBox::critical(&window, "WayClicker Error", msg);
                      }
                    });
@@ -300,6 +401,14 @@ int main(int argc, char *argv[]) {
       stopClicked();
     else
       startClicked();
+  });
+
+  QObject::connect(bind_button, &QPushButton::clicked, [&] {
+    RebindDialog d(&window);
+    if (d.exec() == QDialog::Accepted) {
+      hotkey_worker.rebind(d.key, d.mods);
+      pending_text = d.text;
+    }
   });
 
   hotkey_worker.start();
